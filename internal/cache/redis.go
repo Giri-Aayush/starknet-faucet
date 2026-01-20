@@ -121,10 +121,11 @@ func (r *RedisClient) IncrementIPDailyLimit(ctx context.Context, ip string, incr
 	return r.client.Expire(ctx, key, 24*time.Hour).Err()
 }
 
-// CheckTokenHourlyThrottle checks if a specific token was requested in the last hour
+// CheckTokenHourlyThrottle checks if a specific token on a specific network was requested in the last hour
 // Returns (canRequest, nextAvailableTime, error)
-func (r *RedisClient) CheckTokenHourlyThrottle(ctx context.Context, ip, token string) (bool, *time.Time, error) {
-	key := fmt.Sprintf("throttle:ip:token:%s:%s", ip, token)
+// The throttle is per-network, so Starknet ETH and Ethereum ETH have separate throttles
+func (r *RedisClient) CheckTokenHourlyThrottle(ctx context.Context, ip, network, token string) (bool, *time.Time, error) {
+	key := fmt.Sprintf("throttle:ip:network:token:%s:%s:%s", ip, network, token)
 
 	// Check if key exists
 	exists, err := r.client.Exists(ctx, key).Result()
@@ -146,9 +147,10 @@ func (r *RedisClient) CheckTokenHourlyThrottle(ctx context.Context, ip, token st
 	return false, &nextAvailable, nil
 }
 
-// SetTokenHourlyThrottle sets hourly throttle for a token (1 hour cooldown)
-func (r *RedisClient) SetTokenHourlyThrottle(ctx context.Context, ip, token string) error {
-	key := fmt.Sprintf("throttle:ip:token:%s:%s", ip, token)
+// SetTokenHourlyThrottle sets hourly throttle for a token on a specific network (1 hour cooldown)
+// The throttle is per-network, so Starknet ETH and Ethereum ETH have separate throttles
+func (r *RedisClient) SetTokenHourlyThrottle(ctx context.Context, ip, network, token string) error {
+	key := fmt.Sprintf("throttle:ip:network:token:%s:%s:%s", ip, network, token)
 	return r.client.Set(ctx, key, time.Now().Unix(), time.Hour).Err()
 }
 

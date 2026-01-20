@@ -9,51 +9,54 @@ import (
 
 var (
 	apiURL  string
+	network string
 	verbose bool
 	jsonOut bool
 )
 
+// Network to API URL mapping
+var networkURLs = map[string]string{
+	"starknet": "https://starknet-faucet.example.com", // TODO: Update with actual URL
+	"ethereum": "https://ethereum-faucet.example.com", // TODO: Update with actual URL
+}
+
 // rootCmd represents the base command
 var rootCmd = &cobra.Command{
-	Use:   "starknet-faucet",
-	Short: "Starknet Sepolia Testnet Faucet CLI",
-	Long: `A CLI tool to request testnet tokens (ETH and STRK) for Starknet Sepolia.
+	Use:   "faucet",
+	Short: "Multi-Chain Testnet Faucet CLI",
+	Long: `A CLI tool to request testnet tokens from multiple blockchain networks.
+
+Supported Networks:
+  • starknet  - Starknet Sepolia (STRK, ETH)
+  • ethereum  - Ethereum Sepolia (ETH)
 
 Commands:
   request <ADDRESS> [flags]  Request testnet tokens
-  quota                      Check YOUR remaining quota (how many requests left)
+  quota                      Check YOUR remaining quota
   limits                     Show detailed rate limit rules
   status <ADDRESS>           Check request status
   info                       View faucet information
 
 Examples:
-  starknet-faucet request 0xYOUR_ADDRESS              # Request STRK tokens
-  starknet-faucet request 0xYOUR_ADDRESS --token ETH  # Request ETH tokens
-  starknet-faucet request 0xYOUR_ADDRESS --both       # Request both STRK and ETH
-  starknet-faucet quota                               # Check YOUR remaining quota
-  starknet-faucet limits                              # View rate limit rules
-  starknet-faucet status 0xYOUR_ADDRESS               # Check status
+  # Starknet Sepolia
+  faucet request 0xYOUR_ADDRESS --network starknet              # Request STRK
+  faucet request 0xYOUR_ADDRESS --network starknet --token ETH  # Request ETH
+  faucet request 0xYOUR_ADDRESS --network starknet --both       # Request both
+
+  # Ethereum Sepolia
+  faucet request 0xYOUR_ADDRESS --network ethereum              # Request ETH
 
 Rate Limits (per IP):
-  Daily Limit:
-    • 5 requests per day
-    • Single token (STRK or ETH) = 1 request
-    • Both tokens (--both) = 2 requests
-    • After 5th request: 24-hour cooldown
-
-  Hourly Throttle:
-    • 1 STRK request per hour
-    • 1 ETH request per hour
-    • Independent for each token
-
-  Run 'starknet-faucet limits' for detailed examples
+  • 5 requests per day
+  • 1 hour cooldown per token type
+  • After 5th request: 24-hour cooldown
 
 Security:
   • Proof of Work challenge (prevents bot abuse)
   • CAPTCHA verification (human check)
 
 Need help? Visit: https://github.com/Giri-Aayush/starknet-faucet`,
-	Version: "1.0.16",
+	Version: "1.0.17",
 }
 
 // Execute runs the root command
@@ -65,8 +68,9 @@ func Execute() {
 }
 
 func init() {
-	// Global flags
-	rootCmd.PersistentFlags().StringVar(&apiURL, "api-url", "https://intermediate-albertine-aayushgiri-e93ace53.koyeb.app", "Faucet API URL")
+	// Global flags - network has no default, must be specified
+	rootCmd.PersistentFlags().StringVar(&network, "network", "", "Blockchain network (required: starknet, ethereum)")
+	rootCmd.PersistentFlags().StringVar(&apiURL, "api-url", "", "Override faucet API URL (optional)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 	rootCmd.PersistentFlags().BoolVar(&jsonOut, "json", false, "Output in JSON format")
 
@@ -76,4 +80,52 @@ func init() {
 	rootCmd.AddCommand(infoCmd)
 	rootCmd.AddCommand(limitsCmd)
 	rootCmd.AddCommand(quotaCmd)
+}
+
+// ValidateNetwork checks if network is specified and valid
+func ValidateNetwork() error {
+	if network == "" {
+		return fmt.Errorf(`--network flag is required
+
+Please specify a network:
+  --network starknet    Starknet Sepolia (STRK, ETH)
+  --network ethereum    Ethereum Sepolia (ETH)
+
+Example:
+  faucet request 0xYOUR_ADDRESS --network starknet`)
+	}
+
+	validNetworks := []string{"starknet", "ethereum"}
+	for _, valid := range validNetworks {
+		if network == valid {
+			return nil
+		}
+	}
+
+	return fmt.Errorf(`invalid network: %s
+
+Supported networks:
+  starknet    Starknet Sepolia (STRK, ETH)
+  ethereum    Ethereum Sepolia (ETH)`, network)
+}
+
+// GetAPIURL returns the API URL for the selected network
+func GetAPIURL() string {
+	// If explicit URL provided, use it
+	if apiURL != "" {
+		return apiURL
+	}
+
+	// Otherwise, look up by network
+	if url, ok := networkURLs[network]; ok {
+		return url
+	}
+
+	// Default to starknet
+	return networkURLs["starknet"]
+}
+
+// GetNetwork returns the selected network
+func GetNetwork() string {
+	return network
 }

@@ -16,6 +16,7 @@ type ChallengeResponse struct {
 type FaucetRequest struct {
 	Address     string `json:"address" validate:"required"`
 	Token       string `json:"token" validate:"required,oneof=ETH STRK BOTH"`
+	Network     string `json:"network"`                        // Optional: starknet, ethereum (defaults to server's default)
 	ChallengeID string `json:"challenge_id" validate:"required"`
 	Nonce       int64  `json:"nonce" validate:"required"`
 }
@@ -57,10 +58,11 @@ type StatusResponse struct {
 
 // InfoResponse represents information about the faucet
 type InfoResponse struct {
-	Network      string         `json:"network"`
-	Limits       LimitInfo      `json:"limits"`
-	PoW          PoWInfo        `json:"pow"`
-	FaucetBalance BalanceInfo   `json:"faucet_balance"`
+	Network           string         `json:"network"`
+	Limits            LimitInfo      `json:"limits"`
+	PoW               PoWInfo        `json:"pow"`
+	FaucetBalance     BalanceInfo    `json:"faucet_balance"`
+	AvailableNetworks []string       `json:"available_networks,omitempty"`
 }
 
 // LimitInfo contains information about faucet limits

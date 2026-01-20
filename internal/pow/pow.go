@@ -5,11 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Giri-Aayush/starknet-faucet/internal/models"
 )
+
+// TestModeNonce is the magic nonce that bypasses PoW in test mode
+const TestModeNonce int64 = -1
 
 // Challenge represents a PoW challenge
 type Challenge struct {
@@ -65,6 +69,11 @@ func (g *Generator) GenerateChallenge() (*models.ChallengeResponse, *Challenge, 
 
 // VerifyPoW verifies a PoW solution
 func (g *Generator) VerifyPoW(challenge string, nonce int64, difficulty int) bool {
+	// Test mode bypass: if FAUCET_TEST_MODE=1 and nonce is -1, skip verification
+	if nonce == TestModeNonce && os.Getenv("FAUCET_TEST_MODE") == "1" {
+		return true
+	}
+
 	// Ensure difficulty matches
 	if difficulty != g.difficulty {
 		return false

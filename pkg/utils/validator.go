@@ -1,58 +1,26 @@
 package utils
 
 import (
-	"fmt"
-	"regexp"
-	"strings"
+	starknet "github.com/Giri-Aayush/starknet-faucet/chains/starknet-sepolia"
 )
 
-var (
-	// Starknet address regex: 0x followed by up to 64 hex characters
-	starknetAddressRegex = regexp.MustCompile(`^0x[0-9a-fA-F]{1,64}$`)
-)
-
-// ValidateStarknetAddress validates a Starknet address format
+// ValidateStarknetAddress validates a Starknet address format.
+// This is a convenience wrapper around the chain-specific validator
+// for backward compatibility.
 func ValidateStarknetAddress(address string) error {
-	if address == "" {
-		return fmt.Errorf("address cannot be empty")
-	}
-
-	if !strings.HasPrefix(address, "0x") {
-		return fmt.Errorf("address must start with 0x")
-	}
-
-	if !starknetAddressRegex.MatchString(address) {
-		return fmt.Errorf("invalid Starknet address format")
-	}
-
-	// Normalize to 66 characters (0x + 64 hex chars) by padding with zeros
-	if len(address) < 66 {
-		hexPart := address[2:]
-		paddedHex := fmt.Sprintf("%064s", hexPart)
-		paddedHex = strings.ReplaceAll(paddedHex, " ", "0")
-		_ = "0x" + paddedHex
-	}
-
-	return nil
+	return starknet.ValidateAddress(address)
 }
 
-// NormalizeStarknetAddress normalizes a Starknet address to 66 characters
+// NormalizeStarknetAddress normalizes a Starknet address to 66 characters.
+// This is a convenience wrapper around the chain-specific normalizer
+// for backward compatibility.
 func NormalizeStarknetAddress(address string) string {
-	if len(address) >= 66 {
-		return address
-	}
-
-	hexPart := address[2:]
-	paddedHex := fmt.Sprintf("%064s", hexPart)
-	paddedHex = strings.ReplaceAll(paddedHex, " ", "0")
-	return "0x" + paddedHex
+	return starknet.NormalizeAddress(address)
 }
 
-// ValidateToken validates a token type
+// ValidateToken validates a token type for Starknet.
+// This is a convenience wrapper around the chain-specific validator
+// for backward compatibility.
 func ValidateToken(token string) error {
-	token = strings.ToUpper(token)
-	if token != "ETH" && token != "STRK" {
-		return fmt.Errorf("invalid token: must be ETH or STRK")
-	}
-	return nil
+	return starknet.ValidateToken(token)
 }

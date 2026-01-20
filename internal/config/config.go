@@ -1,90 +1,91 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
-	"strconv"
+	"path/filepath"
 
 	"github.com/joho/godotenv"
 )
 
-// Config holds all configuration for the application
+// Config holds the global application configuration loaded from root config.json and .env
+// Chain-specific configuration is loaded separately by each chain from their own config.json
 type Config struct {
-	// Server
-	Port     string
-	LogLevel string
-	Network  string
+	// Server settings
+	Server ServerConfig `json:"server"`
 
-	// Starknet
-	FaucetPrivateKey string
-	FaucetAddress    string
-	StarknetRPCURL   string
-	ETHTokenAddress  string
-	STRKTokenAddress string
+	// PoW settings
+	PoW PoWConfig `json:"pow"`
 
-	// Redis
-	RedisURL string
+	// Rate limiting
+	RateLimits RateLimitConfig `json:"rate_limits"`
 
-	// Faucet Settings
-	PoWDifficulty   int
-	DripAmountSTRK  string
-	DripAmountETH   string
-	ChallengeTTL    int // in seconds
-
-	// Rate Limiting (Simplified)
-	MaxRequestsPerDayIP  int // Max requests per IP per day (5) - single token=1, BOTH=2
-	MaxChallengesPerHour int // Max PoW challenges per IP per hour (8)
-
-	// Global Distribution Limits (prevents drain attacks)
-	MaxTokensPerHourSTRK  float64 // Max STRK distributed per hour globally
-	MaxTokensPerDaySTRK   float64 // Max STRK per day globally
-	MaxTokensPerHourETH   float64 // Max ETH distributed per hour globally
-	MaxTokensPerDayETH    float64 // Max ETH per day globally
-	MinBalanceProtectPct  int     // Stop distributing when balance drops to this % (e.g., 20 = stop at 20%)
+	// From .env (secrets)
+	RedisURL string `json:"-"`
 }
 
-// Load loads configuration from environment variables
+// ServerConfig holds server configuration
+type ServerConfig struct {
+	Port     int    `json:"port"`
+	LogLevel string `json:"log_level"`
+}
+
+// PoWConfig holds proof of work configuration
+type PoWConfig struct {
+	Difficulty      int `json:"difficulty"`
+	ChallengeTTLSec int `json:"challenge_ttl_seconds"`
+}
+
+// RateLimitConfig holds rate limiting configuration
+type RateLimitConfig struct {
+	MaxRequestsPerDayIP  int `json:"max_requests_per_day_ip"`
+	MaxChallengesPerHour int `json:"max_challenges_per_hour"`
+}
+
+// ChainConfig holds configuration for a specific chain (loaded from chain's config.json)
+type ChainConfig struct {
+	Name                 string                 `json:"name"`
+	ChainID              interface{}            `json:"chain_id"` // Can be string or int
+	Tokens               map[string]TokenConfig `json:"tokens"`
+	MinBalanceProtectPct int                    `json:"min_balance_protect_pct"`
+	ExplorerURL          string                 `json:"explorer_url"`
+}
+
+// TokenConfig holds configuration for a specific token
+type TokenConfig struct {
+	ContractAddress string  `json:"contract_address,omitempty"`
+	DripAmount      string  `json:"drip_amount"`
+	MaxPerHour      float64 `json:"max_per_hour"`
+	MaxPerDay       float64 `json:"max_per_day"`
+}
+
+// Load loads global configuration from root config.json and .env
 func Load() (*Config, error) {
-	// Try to load .env file (optional)
+	// Load .env for secrets
 	_ = godotenv.Load()
 
-	config := &Config{
-		// Server defaults
-		Port:     getEnv("PORT", "3000"),
-		LogLevel: getEnv("LOG_LEVEL", "info"),
-		Network:  getEnv("NETWORK", "sepolia"),
-
-		// Starknet (required)
-		FaucetPrivateKey: getEnv("FAUCET_PRIVATE_KEY", ""),
-		FaucetAddress:    getEnv("FAUCET_ADDRESS", ""),
-		StarknetRPCURL:   getEnv("STARKNET_RPC_URL", ""),
-
-		// Token addresses - Sepolia defaults
-		ETHTokenAddress:  getEnv("ETH_TOKEN_ADDRESS", "0x049d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7"),
-		STRKTokenAddress: getEnv("STRK_TOKEN_ADDRESS", "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d"),
-
-		// Redis (required)
-		RedisURL: getEnv("REDIS_URL", "redis://localhost:6379"),
-
-		// Faucet settings
-		PoWDifficulty:  getEnvAsInt("POW_DIFFICULTY", 4),
-		DripAmountSTRK: getEnv("DRIP_AMOUNT_STRK", "10"),
-		DripAmountETH:  getEnv("DRIP_AMOUNT_ETH", "0.01"),
-		ChallengeTTL:   getEnvAsInt("CHALLENGE_TTL", 300), // 5 minutes
-
-		// Rate limiting (simplified)
-		MaxRequestsPerDayIP:  getEnvAsInt("MAX_REQUESTS_PER_DAY_IP", 5), // 5 requests/day per IP
-		MaxChallengesPerHour: getEnvAsInt("MAX_CHALLENGES_PER_HOUR", 8), // 8 challenges/hour per IP
-
-		// Global distribution limits (anti-drain protection) - set to 0 to disable
-		MaxTokensPerHourSTRK: getEnvAsFloat("MAX_TOKENS_PER_HOUR_STRK", 0), // 0 = disabled
-		MaxTokensPerDaySTRK:  getEnvAsFloat("MAX_TOKENS_PER_DAY_STRK", 0),  // 0 = disabled
-		MaxTokensPerHourETH:  getEnvAsFloat("MAX_TOKENS_PER_HOUR_ETH", 0),  // 0 = disabled
-		MaxTokensPerDayETH:   getEnvAsFloat("MAX_TOKENS_PER_DAY_ETH", 0),   // 0 = disabled
-		MinBalanceProtectPct: getEnvAsInt("MIN_BALANCE_PROTECT_PCT", 5),    // Stop at 5% remaining
+	// Find root config.json
+	configPath, err := FindRootConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("failed to find config.json: %w", err)
 	}
 
-	// Validate required fields
+	// Read config.json
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read config.json: %w", err)
+	}
+
+	config := &Config{}
+	if err := json.Unmarshal(data, config); err != nil {
+		return nil, fmt.Errorf("failed to parse config.json: %w", err)
+	}
+
+	// Load secrets from environment
+	config.RedisURL = getEnv("REDIS_URL", "redis://localhost:6379")
+
+	// Validate
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -92,29 +93,89 @@ func Load() (*Config, error) {
 	return config, nil
 }
 
+// FindRootConfigFile looks for config.json in current and parent directories
+func FindRootConfigFile() (string, error) {
+	// Try current directory first
+	if _, err := os.Stat("config.json"); err == nil {
+		return "config.json", nil
+	}
+
+	// Try to find it relative to executable
+	execPath, err := os.Executable()
+	if err == nil {
+		execDir := filepath.Dir(execPath)
+		configPath := filepath.Join(execDir, "config.json")
+		if _, err := os.Stat(configPath); err == nil {
+			return configPath, nil
+		}
+	}
+
+	// Try working directory
+	wd, err := os.Getwd()
+	if err == nil {
+		configPath := filepath.Join(wd, "config.json")
+		if _, err := os.Stat(configPath); err == nil {
+			return configPath, nil
+		}
+	}
+
+	return "", fmt.Errorf("config.json not found")
+}
+
+// LoadChainConfig loads a chain's config.json from the specified directory
+func LoadChainConfig(chainDir string) (*ChainConfig, error) {
+	configPath := filepath.Join(chainDir, "config.json")
+
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", configPath, err)
+	}
+
+	config := &ChainConfig{}
+	if err := json.Unmarshal(data, config); err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", configPath, err)
+	}
+
+	return config, nil
+}
+
 // Validate checks if all required configuration is present
 func (c *Config) Validate() error {
-	if c.FaucetPrivateKey == "" {
-		return fmt.Errorf("FAUCET_PRIVATE_KEY is required")
-	}
-	if c.FaucetAddress == "" {
-		return fmt.Errorf("FAUCET_ADDRESS is required")
-	}
-	if c.StarknetRPCURL == "" {
-		return fmt.Errorf("STARKNET_RPC_URL is required")
-	}
 	if c.RedisURL == "" {
-		return fmt.Errorf("REDIS_URL is required")
+		return &ConfigError{Field: "REDIS_URL", Message: "is required (set in .env)"}
 	}
+
+	if c.Server.Port == 0 {
+		c.Server.Port = 8080
+	}
+
+	if c.PoW.Difficulty == 0 {
+		c.PoW.Difficulty = 4
+	}
+
+	if c.PoW.ChallengeTTLSec == 0 {
+		c.PoW.ChallengeTTLSec = 300
+	}
+
+	if c.RateLimits.MaxRequestsPerDayIP == 0 {
+		c.RateLimits.MaxRequestsPerDayIP = 5
+	}
+
+	if c.RateLimits.MaxChallengesPerHour == 0 {
+		c.RateLimits.MaxChallengesPerHour = 10
+	}
+
 	return nil
 }
 
-// GetExplorerURL returns the block explorer URL for the configured network
-func (c *Config) GetExplorerURL(txHash string) string {
-	if c.Network == "mainnet" {
-		return fmt.Sprintf("https://voyager.online/tx/%s", txHash)
-	}
-	return fmt.Sprintf("https://sepolia.voyager.online/tx/%s", txHash)
+// ConfigError represents a configuration error
+type ConfigError struct {
+	Field   string
+	Message string
+}
+
+func (e *ConfigError) Error() string {
+	return e.Field + " " + e.Message
 }
 
 // Helper functions
@@ -126,26 +187,34 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
-func getEnvAsInt(key string, defaultValue int) int {
-	valueStr := os.Getenv(key)
-	if valueStr == "" {
-		return defaultValue
-	}
-	value, err := strconv.Atoi(valueStr)
-	if err != nil {
-		return defaultValue
-	}
-	return value
+// Accessor methods for global config
+
+// Port returns the server port
+func (c *Config) Port() string {
+	return fmt.Sprintf("%d", c.Server.Port)
 }
 
-func getEnvAsFloat(key string, defaultValue float64) float64 {
-	valueStr := os.Getenv(key)
-	if valueStr == "" {
-		return defaultValue
-	}
-	value, err := strconv.ParseFloat(valueStr, 64)
-	if err != nil {
-		return defaultValue
-	}
-	return value
+// LogLevel returns the log level
+func (c *Config) LogLevel() string {
+	return c.Server.LogLevel
+}
+
+// PoWDifficulty returns the PoW difficulty
+func (c *Config) PoWDifficulty() int {
+	return c.PoW.Difficulty
+}
+
+// ChallengeTTL returns the challenge TTL in seconds
+func (c *Config) ChallengeTTL() int {
+	return c.PoW.ChallengeTTLSec
+}
+
+// MaxRequestsPerDayIP returns the max requests per day per IP
+func (c *Config) MaxRequestsPerDayIP() int {
+	return c.RateLimits.MaxRequestsPerDayIP
+}
+
+// MaxChallengesPerHour returns the max challenges per hour
+func (c *Config) MaxChallengesPerHour() int {
+	return c.RateLimits.MaxChallengesPerHour
 }
