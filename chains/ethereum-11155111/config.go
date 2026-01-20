@@ -40,12 +40,27 @@ type Config struct {
 
 // getChainDir returns the directory where this chain's config.json is located
 func getChainDir() string {
-	// Get the directory of this source file
+	// First, try relative to current working directory
+	if _, err := os.Stat("chains/ethereum-11155111/config.json"); err == nil {
+		return "chains/ethereum-11155111"
+	}
+
+	// Try relative to executable
+	if execPath, err := os.Executable(); err == nil {
+		execDir := filepath.Dir(execPath)
+		chainDir := filepath.Join(execDir, "chains", "ethereum-11155111")
+		if _, err := os.Stat(filepath.Join(chainDir, "config.json")); err == nil {
+			return chainDir
+		}
+	}
+
+	// Fallback: try using runtime.Caller for development
 	_, filename, _, ok := runtime.Caller(0)
 	if ok {
 		return filepath.Dir(filename)
 	}
-	// Fallback to chains/ethereum-11155111
+
+	// Final fallback
 	return "chains/ethereum-11155111"
 }
 
