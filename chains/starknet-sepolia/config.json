@@ -1,0 +1,20 @@
+{
+  "name": "Starknet Sepolia",
+  "chain_id": "sepolia",
+  "tokens": {
+    "STRK": {
+      "contract_address": "0x04718f5a0Fc34cC1AF16A1cdee98fFB20C31f5cD61D6Ab07201858f4287c938D",
+      "drip_amount": "1",
+      "max_per_hour": 20.0,
+      "max_per_day": 100.0
+    },
+    "ETH": {
+      "contract_address": "0x049d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7",
+      "drip_amount": "0.01",
+      "max_per_hour": 0.5,
+      "max_per_day": 2.0
+    }
+  },
+  "min_balance_protect_pct": 5,
+  "explorer_url": "https://sepolia.voyager.online/tx/"
+}

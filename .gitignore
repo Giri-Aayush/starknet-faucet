@@ -6,6 +6,7 @@
 *.dylib
 /server
 /cli
+/faucet
 starknet-faucet
 *.test
 *.out

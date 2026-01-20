@@ -8,39 +8,110 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/Giri-Aayush/starknet-faucet/chains"
 	"github.com/Giri-Aayush/starknet-faucet/internal/cache"
 	"github.com/Giri-Aayush/starknet-faucet/internal/config"
 	"github.com/Giri-Aayush/starknet-faucet/internal/models"
 	"github.com/Giri-Aayush/starknet-faucet/internal/pow"
-	"github.com/Giri-Aayush/starknet-faucet/internal/starknet"
-	"github.com/Giri-Aayush/starknet-faucet/pkg/utils"
 	"go.uber.org/zap"
 )
 
-// Handler contains dependencies for API handlers
-type Handler struct {
-	config        *config.Config
-	logger        *zap.Logger
-	redis         *cache.RedisClient
-	starknet      *starknet.FaucetClient
-	powGenerator  *pow.Generator
+// ChainProvider provides chain-specific configuration.
+type ChainProvider interface {
+	GetDripAmount(token string) string
+	GetMaxTokensPerHour(token string) float64
+	GetMaxTokensPerDay(token string) float64
+	GetMinBalanceProtectPct() int
+	GetFaucetAddress() string
 }
 
-// NewHandler creates a new API handler
+// Handler contains dependencies for API handlers
+type Handler struct {
+	config            *config.Config
+	logger            *zap.Logger
+	redis             *cache.RedisClient
+	chains            map[string]chains.Chain
+	providers         map[string]ChainProvider
+	powGenerator      *pow.Generator
+	defaultNetwork    string
+}
+
+// NewMultiChainHandler creates a new multi-chain API handler
+func NewMultiChainHandler(
+	cfg *config.Config,
+	logger *zap.Logger,
+	redis *cache.RedisClient,
+	chainRegistry map[string]chains.Chain,
+	providerRegistry map[string]ChainProvider,
+	powGenerator *pow.Generator,
+) *Handler {
+	// Determine default network (prefer starknet if available)
+	defaultNetwork := ""
+	if _, ok := chainRegistry["starknet"]; ok {
+		defaultNetwork = "starknet"
+	} else if _, ok := chainRegistry["ethereum"]; ok {
+		defaultNetwork = "ethereum"
+	} else {
+		// Use first available
+		for name := range chainRegistry {
+			defaultNetwork = name
+			break
+		}
+	}
+
+	return &Handler{
+		config:         cfg,
+		logger:         logger,
+		redis:          redis,
+		chains:         chainRegistry,
+		providers:      providerRegistry,
+		powGenerator:   powGenerator,
+		defaultNetwork: defaultNetwork,
+	}
+}
+
+// NewHandler creates a new API handler (backward compatible - single chain)
 func NewHandler(
 	cfg *config.Config,
 	logger *zap.Logger,
 	redis *cache.RedisClient,
-	starknetClient *starknet.FaucetClient,
+	chain chains.Chain,
+	chainProvider ChainProvider,
 	powGenerator *pow.Generator,
 ) *Handler {
+	chainName := chain.GetChainName()
 	return &Handler{
-		config:       cfg,
-		logger:       logger,
-		redis:        redis,
-		starknet:     starknetClient,
-		powGenerator: powGenerator,
+		config:         cfg,
+		logger:         logger,
+		redis:          redis,
+		chains:         map[string]chains.Chain{chainName: chain},
+		providers:      map[string]ChainProvider{chainName: chainProvider},
+		powGenerator:   powGenerator,
+		defaultNetwork: chainName,
 	}
+}
+
+// getChain returns the chain and provider for the given network
+func (h *Handler) getChain(network string) (chains.Chain, ChainProvider, error) {
+	if network == "" {
+		network = h.defaultNetwork
+	}
+
+	chain, ok := h.chains[network]
+	if !ok {
+		available := make([]string, 0, len(h.chains))
+		for name := range h.chains {
+			available = append(available, name)
+		}
+		return nil, nil, fmt.Errorf("unsupported network: %s (available: %s)", network, strings.Join(available, ", "))
+	}
+
+	provider, ok := h.providers[network]
+	if !ok {
+		return nil, nil, fmt.Errorf("provider not found for network: %s", network)
+	}
+
+	return chain, provider, nil
 }
 
 // GetChallenge generates a new PoW challenge
@@ -72,7 +143,7 @@ func (h *Handler) GetChallenge(c *fiber.Ctx) error {
 	}
 
 	// Store challenge in Redis
-	ttl := time.Duration(h.config.ChallengeTTL) * time.Second
+	ttl := time.Duration(h.config.ChallengeTTL()) * time.Second
 	if err := h.redis.StoreChallenge(ctx, challenge.ID, challenge.Challenge, ttl); err != nil {
 		h.logger.Error("Failed to store challenge", zap.Error(err))
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -105,23 +176,32 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 		})
 	}
 
-	// Validate address
-	if err := utils.ValidateStarknetAddress(req.Address); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
-			Error: fmt.Sprintf("Invalid address: %s", err.Error()),
-		})
-	}
-
-	// Validate token
-	req.Token = strings.ToUpper(req.Token)
-	if err := utils.ValidateToken(req.Token); err != nil {
+	// Get the chain for the specified network
+	chain, chainProvider, err := h.getChain(req.Network)
+	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Error: err.Error(),
 		})
 	}
 
-	// NEW SIMPLIFIED RATE LIMITING
+	// Validate address using chain-specific validation
+	if err := chain.ValidateAddress(req.Address); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Error: fmt.Sprintf("Invalid address: %s", err.Error()),
+		})
+	}
 
+	// Validate token using chain-specific validation
+	req.Token = strings.ToUpper(req.Token)
+	if req.Token != "BOTH" {
+		if err := chain.ValidateToken(req.Token); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+				Error: err.Error(),
+			})
+		}
+	}
+
+	// NEW SIMPLIFIED RATE LIMITING
 	ip := c.IP()
 
 	// 1. Check IP daily limit (5 requests/day) and 24h cooldown
@@ -136,7 +216,7 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 	// If in 24h cooldown after hitting limit
 	if !canRequest && cooldownEnd != nil {
 		hoursRemaining := time.Until(*cooldownEnd).Hours()
-		errorMsg := fmt.Sprintf("Daily limit reached. In 24-hour cooldown (%.1f hours remaining). Run 'starknet-faucet limits' for details.",
+		errorMsg := fmt.Sprintf("Daily limit reached. In 24-hour cooldown (%.1f hours remaining). Run 'faucet limits' for details.",
 			hoursRemaining)
 		return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
 			Error: errorMsg,
@@ -150,54 +230,45 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 	}
 
 	// Check if there's enough quota
-	if !canRequest || (currentCount+requestCost) > h.config.MaxRequestsPerDayIP {
+	if !canRequest || (currentCount+requestCost) > h.config.MaxRequestsPerDayIP() {
 		used, _, _, _ := h.redis.GetIPDailyQuota(ctx, ip)
-		errorMsg := fmt.Sprintf("IP daily limit reached (%d/%d requests used). Run 'starknet-faucet limits' for details.",
-			used, h.config.MaxRequestsPerDayIP)
+		errorMsg := fmt.Sprintf("IP daily limit reached (%d/%d requests used). Run 'faucet limits' for details.",
+			used, h.config.MaxRequestsPerDayIP())
 		return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
 			Error: errorMsg,
 		})
 	}
 
-	// 2. Check per-token hourly throttle
-	if req.Token == "BOTH" {
-		// For BOTH, check both STRK and ETH throttles
-		canRequestSTRK, nextSTRK, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, "STRK")
-		if err != nil {
-			h.logger.Error("Failed to check STRK throttle", zap.Error(err))
-			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-				Error: "Failed to check rate limit",
-			})
-		}
-		if !canRequestSTRK {
-			minutesRemaining := int(time.Until(*nextSTRK).Minutes())
-			used, _, _, _ := h.redis.GetIPDailyQuota(ctx, ip)
-			errorMsg := fmt.Sprintf("STRK hourly throttle active. Next request in %d min. Daily quota: %d/%d used. Run 'starknet-faucet limits' for details.",
-				minutesRemaining, used, h.config.MaxRequestsPerDayIP)
-			return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
-				Error: errorMsg,
-			})
-		}
+	// 2. Check per-token hourly throttle (per-network: Starknet ETH and Ethereum ETH have separate throttles)
+	network := req.Network
+	if network == "" {
+		network = h.defaultNetwork
+	}
 
-		canRequestETH, nextETH, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, "ETH")
-		if err != nil {
-			h.logger.Error("Failed to check ETH throttle", zap.Error(err))
-			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-				Error: "Failed to check rate limit",
-			})
-		}
-		if !canRequestETH {
-			minutesRemaining := int(time.Until(*nextETH).Minutes())
-			used, _, _, _ := h.redis.GetIPDailyQuota(ctx, ip)
-			errorMsg := fmt.Sprintf("ETH hourly throttle active. Next request in %d min. Daily quota: %d/%d used. Run 'starknet-faucet limits' for details.",
-				minutesRemaining, used, h.config.MaxRequestsPerDayIP)
-			return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
-				Error: errorMsg,
-			})
+	if req.Token == "BOTH" {
+		// For BOTH, check all supported tokens for this network
+		supportedTokens := chain.GetSupportedTokens()
+		for _, token := range supportedTokens {
+			canRequestToken, nextTime, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, network, token)
+			if err != nil {
+				h.logger.Error("Failed to check token throttle", zap.Error(err), zap.String("token", token))
+				return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
+					Error: "Failed to check rate limit",
+				})
+			}
+			if !canRequestToken {
+				minutesRemaining := int(time.Until(*nextTime).Minutes())
+				used, _, _, _ := h.redis.GetIPDailyQuota(ctx, ip)
+				errorMsg := fmt.Sprintf("%s hourly throttle active on %s. Next request in %d min. Daily quota: %d/%d used. Run 'faucet limits' for details.",
+					token, network, minutesRemaining, used, h.config.MaxRequestsPerDayIP())
+				return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
+					Error: errorMsg,
+				})
+			}
 		}
 	} else {
-		// For single token, check that token's throttle
-		canRequestToken, nextAvailable, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, req.Token)
+		// For single token, check that token's throttle on this network
+		canRequestToken, nextAvailable, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, network, req.Token)
 		if err != nil {
 			h.logger.Error("Failed to check token throttle", zap.Error(err), zap.String("token", req.Token))
 			return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -207,8 +278,8 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 		if !canRequestToken {
 			minutesRemaining := int(time.Until(*nextAvailable).Minutes())
 			used, _, _, _ := h.redis.GetIPDailyQuota(ctx, ip)
-			errorMsg := fmt.Sprintf("%s hourly throttle active. Next request in %d min. Daily quota: %d/%d used. Run 'starknet-faucet limits' for details.",
-				req.Token, minutesRemaining, used, h.config.MaxRequestsPerDayIP)
+			errorMsg := fmt.Sprintf("%s hourly throttle active on %s. Next request in %d min. Daily quota: %d/%d used. Run 'faucet limits' for details.",
+				req.Token, network, minutesRemaining, used, h.config.MaxRequestsPerDayIP())
 			return c.Status(fiber.StatusTooManyRequests).JSON(models.ErrorResponse{
 				Error: errorMsg,
 			})
@@ -224,7 +295,7 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 	}
 
 	// Verify PoW solution
-	if !h.powGenerator.VerifyPoW(storedChallenge, req.Nonce, h.config.PoWDifficulty) {
+	if !h.powGenerator.VerifyPoW(storedChallenge, req.Nonce, h.config.PoWDifficulty()) {
 		h.logger.Warn("Invalid PoW solution",
 			zap.String("challenge_id", req.ChallengeID),
 			zap.Int64("nonce", req.Nonce),
@@ -242,24 +313,14 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 
 	// Handle BOTH token request
 	if req.Token == "BOTH" {
-		return h.handleBothTokensRequest(c, ctx, req, ip)
+		return h.handleBothTokensRequest(c, ctx, req, ip, chain, chainProvider)
 	}
 
-	// Determine amount (single token)
-	var amountStr string
-	var amountFloat float64
-	var maxHourly, maxDaily float64
-	if req.Token == "STRK" {
-		amountStr = h.config.DripAmountSTRK
-		amountFloat, _ = strconv.ParseFloat(amountStr, 64)
-		maxHourly = h.config.MaxTokensPerHourSTRK
-		maxDaily = h.config.MaxTokensPerDaySTRK
-	} else {
-		amountStr = h.config.DripAmountETH
-		amountFloat, _ = strconv.ParseFloat(amountStr, 64)
-		maxHourly = h.config.MaxTokensPerHourETH
-		maxDaily = h.config.MaxTokensPerDayETH
-	}
+	// Determine amount (single token) using chain provider
+	amountStr := chainProvider.GetDripAmount(req.Token)
+	amountFloat, _ := strconv.ParseFloat(amountStr, 64)
+	maxHourly := chainProvider.GetMaxTokensPerHour(req.Token)
+	maxDaily := chainProvider.GetMaxTokensPerDay(req.Token)
 
 	// Check global distribution limits (anti-drain protection)
 	canDistribute, err := h.redis.TrackGlobalDistribution(ctx, req.Token, amountFloat, maxHourly, maxDaily)
@@ -280,7 +341,7 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 	}
 
 	// Check minimum balance protection (stop at configured percentage)
-	currentBalance, err := h.starknet.GetBalance(ctx, h.config.FaucetAddress, req.Token)
+	currentBalance, err := chain.GetBalance(ctx, chainProvider.GetFaucetAddress(), req.Token)
 	if err != nil {
 		h.logger.Error("Failed to check faucet balance", zap.Error(err))
 		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
@@ -289,11 +350,11 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 	}
 
 	// Convert amount to wei for comparison
-	amountWei := starknet.AmountToWei(amountFloat)
+	amountWei := chains.AmountToWei(amountFloat)
 
 	// Check if balance would drop below minimum threshold
-	minBalancePct := float64(h.config.MinBalanceProtectPct) / 100.0
-	currentBalanceFloat := starknet.WeiToAmount(currentBalance)
+	minBalancePct := float64(chainProvider.GetMinBalanceProtectPct()) / 100.0
+	currentBalanceFloat := chains.WeiToAmount(currentBalance)
 	minBalanceRequired := currentBalanceFloat * minBalancePct
 	balanceAfterTransfer := currentBalanceFloat - amountFloat
 
@@ -311,13 +372,14 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 
 	// Transfer tokens
 	h.logger.Info("Transferring tokens",
+		zap.String("network", req.Network),
 		zap.String("recipient", req.Address),
 		zap.String("token", req.Token),
 		zap.String("amount", amountStr),
 		zap.String("ip", ip),
 	)
 
-	txHash, err := h.starknet.TransferTokens(ctx, req.Address, req.Token, amountWei)
+	txHash, err := chain.TransferTokens(ctx, req.Address, req.Token, amountWei)
 	if err != nil {
 		h.logger.Error("Failed to transfer tokens",
 			zap.Error(err),
@@ -334,8 +396,8 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 		h.logger.Error("Failed to increment IP daily limit", zap.Error(err))
 	}
 
-	// Set token hourly throttle (1 hour cooldown for this token)
-	if err := h.redis.SetTokenHourlyThrottle(ctx, ip, req.Token); err != nil {
+	// Set token hourly throttle (1 hour cooldown for this token on this network)
+	if err := h.redis.SetTokenHourlyThrottle(ctx, ip, network, req.Token); err != nil {
 		h.logger.Error("Failed to set token throttle", zap.Error(err))
 	}
 
@@ -345,7 +407,7 @@ func (h *Handler) RequestTokens(c *fiber.Ctx) error {
 		TxHash:      txHash,
 		Amount:      amountStr,
 		Token:       req.Token,
-		ExplorerURL: h.config.GetExplorerURL(txHash),
+		ExplorerURL: chain.GetExplorerURL(txHash),
 		Message:     "Tokens sent successfully",
 	}
 
@@ -363,15 +425,24 @@ func (h *Handler) GetStatus(c *fiber.Ctx) error {
 	ctx := context.Background()
 
 	address := c.Params("address")
+	network := c.Query("network", h.defaultNetwork)
 
-	// Validate address
-	if err := utils.ValidateStarknetAddress(address); err != nil {
+	// Get the chain for the specified network
+	chain, _, err := h.getChain(network)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Error: err.Error(),
+		})
+	}
+
+	// Validate address using chain-specific validation
+	if err := chain.ValidateAddress(address); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
 			Error: fmt.Sprintf("Invalid address: %s", err.Error()),
 		})
 	}
 
-	// Get IP from request (status endpoint doesn't have strict auth, just returns info)
+	// Get IP from request
 	ip := c.IP()
 
 	// Get IP daily quota
@@ -403,74 +474,86 @@ func (h *Handler) GetStatus(c *fiber.Ctx) error {
 // GetInfo returns information about the faucet
 func (h *Handler) GetInfo(c *fiber.Ctx) error {
 	ctx := context.Background()
+	network := c.Query("network", h.defaultNetwork)
 
-	// Get faucet balances
-	strkBalance, err := h.starknet.GetBalance(ctx, h.config.FaucetAddress, "STRK")
+	// Get the chain for the specified network
+	chain, chainProvider, err := h.getChain(network)
 	if err != nil {
-		h.logger.Error("Failed to get STRK balance", zap.Error(err))
-		strkBalance = nil
+		return c.Status(fiber.StatusBadRequest).JSON(models.ErrorResponse{
+			Error: err.Error(),
+		})
 	}
 
-	ethBalance, err := h.starknet.GetBalance(ctx, h.config.FaucetAddress, "ETH")
-	if err != nil {
-		h.logger.Error("Failed to get ETH balance", zap.Error(err))
-		ethBalance = nil
+	// Get supported tokens for this chain
+	supportedTokens := chain.GetSupportedTokens()
+
+	// Get faucet balances for each supported token
+	balances := make(map[string]string)
+	for _, token := range supportedTokens {
+		balance, err := chain.GetBalance(ctx, chainProvider.GetFaucetAddress(), token)
+		if err != nil {
+			h.logger.Error("Failed to get balance", zap.Error(err), zap.String("token", token))
+			balances[token] = "0"
+		} else {
+			// Use different precision for different tokens
+			if token == "ETH" {
+				balances[token] = fmt.Sprintf("%.4f", chains.WeiToAmount(balance))
+			} else {
+				balances[token] = fmt.Sprintf("%.2f", chains.WeiToAmount(balance))
+			}
+		}
 	}
 
-	// Convert to readable format
-	strkBalanceStr := "0"
-	ethBalanceStr := "0"
-	if strkBalance != nil {
-		strkBalanceStr = fmt.Sprintf("%.2f", starknet.WeiToAmount(strkBalance))
+	// Build balance info (for backward compatibility with existing API)
+	balanceInfo := models.BalanceInfo{
+		STRK: balances["STRK"],
+		ETH:  balances["ETH"],
 	}
-	if ethBalance != nil {
-		ethBalanceStr = fmt.Sprintf("%.4f", starknet.WeiToAmount(ethBalance))
+	if balanceInfo.STRK == "" {
+		balanceInfo.STRK = "0"
+	}
+	if balanceInfo.ETH == "" {
+		balanceInfo.ETH = "0"
+	}
+
+	// Get available networks
+	availableNetworks := make([]string, 0, len(h.chains))
+	for name := range h.chains {
+		availableNetworks = append(availableNetworks, name)
 	}
 
 	response := models.InfoResponse{
-		Network: h.config.Network,
+		Network: chain.GetNetworkName(),
 		Limits: models.LimitInfo{
-			StrkPerRequest:     h.config.DripAmountSTRK,
-			EthPerRequest:      h.config.DripAmountETH,
-			DailyRequestsPerIP: h.config.MaxRequestsPerDayIP,
+			StrkPerRequest:     chainProvider.GetDripAmount("STRK"),
+			EthPerRequest:      chainProvider.GetDripAmount("ETH"),
+			DailyRequestsPerIP: h.config.MaxRequestsPerDayIP(),
 			TokenThrottleHours: 1, // 1 hour throttle per token
 		},
 		PoW: models.PoWInfo{
 			Enabled:    true,
-			Difficulty: h.config.PoWDifficulty,
+			Difficulty: h.config.PoWDifficulty(),
 		},
-		FaucetBalance: models.BalanceInfo{
-			STRK: strkBalanceStr,
-			ETH:  ethBalanceStr,
-		},
+		FaucetBalance:     balanceInfo,
+		AvailableNetworks: availableNetworks,
 	}
 
 	return c.JSON(response)
 }
 
 // handleBothTokensRequest handles requests for both STRK and ETH tokens
-func (h *Handler) handleBothTokensRequest(c *fiber.Ctx, ctx context.Context, req models.FaucetRequest, ip string) error {
-	// Process both STRK and ETH
-	tokens := []string{"STRK", "ETH"}
+func (h *Handler) handleBothTokensRequest(c *fiber.Ctx, ctx context.Context, req models.FaucetRequest, ip string, chain chains.Chain, chainProvider ChainProvider) error {
+	// Process all supported tokens for this chain
+	tokens := chain.GetSupportedTokens()
 	var transactions []models.TransactionInfo
 	var failedToken string
 
 	for _, token := range tokens {
-		// Determine amount
-		var amountStr string
-		var amountFloat float64
-		var maxHourly, maxDaily float64
-		if token == "STRK" {
-			amountStr = h.config.DripAmountSTRK
-			amountFloat, _ = strconv.ParseFloat(amountStr, 64)
-			maxHourly = h.config.MaxTokensPerHourSTRK
-			maxDaily = h.config.MaxTokensPerDaySTRK
-		} else {
-			amountStr = h.config.DripAmountETH
-			amountFloat, _ = strconv.ParseFloat(amountStr, 64)
-			maxHourly = h.config.MaxTokensPerHourETH
-			maxDaily = h.config.MaxTokensPerDayETH
-		}
+		// Determine amount using chain provider
+		amountStr := chainProvider.GetDripAmount(token)
+		amountFloat, _ := strconv.ParseFloat(amountStr, 64)
+		maxHourly := chainProvider.GetMaxTokensPerHour(token)
+		maxDaily := chainProvider.GetMaxTokensPerDay(token)
 
 		// Check global distribution limits
 		canDistribute, err := h.redis.TrackGlobalDistribution(ctx, token, amountFloat, maxHourly, maxDaily)
@@ -486,16 +569,16 @@ func (h *Handler) handleBothTokensRequest(c *fiber.Ctx, ctx context.Context, req
 		}
 
 		// Check minimum balance protection
-		currentBalance, err := h.starknet.GetBalance(ctx, h.config.FaucetAddress, token)
+		currentBalance, err := chain.GetBalance(ctx, chainProvider.GetFaucetAddress(), token)
 		if err != nil {
 			h.logger.Error("Failed to check faucet balance", zap.Error(err), zap.String("token", token))
 			failedToken = token
 			break
 		}
 
-		amountWei := starknet.AmountToWei(amountFloat)
-		minBalancePct := float64(h.config.MinBalanceProtectPct) / 100.0
-		currentBalanceFloat := starknet.WeiToAmount(currentBalance)
+		amountWei := chains.AmountToWei(amountFloat)
+		minBalancePct := float64(chainProvider.GetMinBalanceProtectPct()) / 100.0
+		currentBalanceFloat := chains.WeiToAmount(currentBalance)
 		minBalanceRequired := currentBalanceFloat * minBalancePct
 		balanceAfterTransfer := currentBalanceFloat - amountFloat
 
@@ -508,7 +591,7 @@ func (h *Handler) handleBothTokensRequest(c *fiber.Ctx, ctx context.Context, req
 		// Transfer tokens
 		h.logger.Info("Transferring tokens", zap.String("recipient", req.Address), zap.String("token", token), zap.String("amount", amountStr))
 
-		txHash, err := h.starknet.TransferTokens(ctx, req.Address, token, amountWei)
+		txHash, err := chain.TransferTokens(ctx, req.Address, token, amountWei)
 		if err != nil {
 			h.logger.Error("Failed to transfer tokens", zap.Error(err), zap.String("token", token))
 			failedToken = token
@@ -520,7 +603,7 @@ func (h *Handler) handleBothTokensRequest(c *fiber.Ctx, ctx context.Context, req
 			Token:       token,
 			Amount:      amountStr,
 			TxHash:      txHash,
-			ExplorerURL: h.config.GetExplorerURL(txHash),
+			ExplorerURL: chain.GetExplorerURL(txHash),
 		})
 
 		h.logger.Info("Tokens sent successfully", zap.String("tx_hash", txHash), zap.String("token", token))
@@ -533,9 +616,13 @@ func (h *Handler) handleBothTokensRequest(c *fiber.Ctx, ctx context.Context, req
 			h.logger.Error("Failed to increment IP daily limit", zap.Error(err))
 		}
 
-		// Set hourly throttle for both tokens
+		// Set hourly throttle for both tokens on this network
+		network := req.Network
+		if network == "" {
+			network = h.defaultNetwork
+		}
 		for _, tx := range transactions {
-			if err := h.redis.SetTokenHourlyThrottle(ctx, ip, tx.Token); err != nil {
+			if err := h.redis.SetTokenHourlyThrottle(ctx, ip, network, tx.Token); err != nil {
 				h.logger.Error("Failed to set token throttle", zap.Error(err), zap.String("token", tx.Token))
 			}
 		}
@@ -563,7 +650,7 @@ func (h *Handler) GetQuota(c *fiber.Ctx) error {
 	ctx := context.Background()
 	ip := c.IP()
 
-	// Get IP daily quota
+	// Get IP daily quota (global across all networks)
 	used, remaining, cooldownEnd, err := h.redis.GetIPDailyQuota(ctx, ip)
 	if err != nil {
 		h.logger.Error("Failed to get IP daily quota", zap.Error(err))
@@ -572,41 +659,35 @@ func (h *Handler) GetQuota(c *fiber.Ctx) error {
 		})
 	}
 
-	// Check token throttles
-	strkThrottled, strkNext, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, "STRK")
-	if err != nil {
-		h.logger.Error("Failed to check STRK throttle", zap.Error(err))
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Error: "Failed to check throttle",
-		})
-	}
+	// Build per-network throttle status
+	networkThrottles := make(map[string]map[string]interface{})
+	for networkName, chain := range h.chains {
+		tokens := chain.GetSupportedTokens()
+		tokenThrottles := make(map[string]interface{})
 
-	ethThrottled, ethNext, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, "ETH")
-	if err != nil {
-		h.logger.Error("Failed to check ETH throttle", zap.Error(err))
-		return c.Status(fiber.StatusInternalServerError).JSON(models.ErrorResponse{
-			Error: "Failed to check throttle",
-		})
+		for _, token := range tokens {
+			available, nextTime, err := h.redis.CheckTokenHourlyThrottle(ctx, ip, networkName, token)
+			if err != nil {
+				h.logger.Error("Failed to check token throttle", zap.Error(err), zap.String("network", networkName), zap.String("token", token))
+				continue
+			}
+			tokenThrottles[strings.ToLower(token)] = map[string]interface{}{
+				"available":       available,
+				"next_request_at": nextTime,
+			}
+		}
+		networkThrottles[networkName] = tokenThrottles
 	}
 
 	response := map[string]interface{}{
 		"daily_limit": map[string]interface{}{
-			"total":              h.config.MaxRequestsPerDayIP,
-			"used":               used,
-			"remaining":          remaining,
-			"cooldown_end":       cooldownEnd,
-			"in_cooldown":        cooldownEnd != nil,
+			"total":        h.config.MaxRequestsPerDayIP(),
+			"used":         used,
+			"remaining":    remaining,
+			"cooldown_end": cooldownEnd,
+			"in_cooldown":  cooldownEnd != nil,
 		},
-		"hourly_throttle": map[string]interface{}{
-			"strk": map[string]interface{}{
-				"available":        strkThrottled,
-				"next_request_at":  strkNext,
-			},
-			"eth": map[string]interface{}{
-				"available":       ethThrottled,
-				"next_request_at": ethNext,
-			},
-		},
+		"hourly_throttle_by_network": networkThrottles,
 	}
 
 	return c.JSON(response)
